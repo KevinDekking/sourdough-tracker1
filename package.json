@@ -1,0 +1,615 @@
+import { useState, useEffect, useRef } from "react";
+
+const FLOUR_TYPES = [
+  { id: "ap", label: "All-Purpose", riseMultiplier: 1.0 },
+  { id: "bread", label: "Bread Flour", riseMultiplier: 0.92 },
+  { id: "whole_wheat", label: "Whole Wheat", riseMultiplier: 0.78 },
+  { id: "rye", label: "Rye", riseMultiplier: 0.65 },
+  { id: "spelt", label: "Spelt", riseMultiplier: 0.85 },
+  { id: "mix", label: "Mixed", riseMultiplier: 0.90 },
+];
+
+const BASE_RISE_HOURS = 4.0;
+const PEAK_WINDOW_HOURS = 2.0;
+const BASE_FEED_CYCLE = 12.0;
+
+function tempMultiplier(c) {
+  if (!c && c !== 0) return 1.0;
+  return Math.pow(2, (c - 21) / 10);
+}
+function ratioMult(s, f) {
+  if (!s || !f) return 1.0;
+  const ratio = parseFloat(f) / parseFloat(s);
+  return Math.max(0.6, Math.min(2.2, 0.75 + ratio * 0.25));
+}
+function computePrediction(feed, model) {
+  const flour = FLOUR_TYPES.find(f => f.id === feed.flourType) || FLOUR_TYPES[0];
+  const tM = tempMultiplier(feed.tempC);
+  const rM = ratioMult(feed.starterG, feed.flourG);
+  const fM = flour.riseMultiplier;
+  const cf = model?.correctionFactor || 1.0;
+  let rise = (BASE_RISE_HOURS / tM) * rM * (1 / fM) * cf;
+  let peak = rise + (PEAK_WINDOW_HOURS / tM) * cf;
+  let cycle = (BASE_FEED_CYCLE / tM) * rM * cf;
+  return { riseHours: rise, peakHours: peak, feedCycle: cycle };
+}
+function getPhase(feedTime, pred, now) {
+  if (!feedTime || !pred) return null;
+  const h = (now - feedTime) / 3600000;
+  if (h < pred.riseHours) return "rising";
+  if (h < pred.peakHours) return "peak";
+  if (h < pred.feedCycle) return "declining";
+  return "hungry";
+}
+function fmtCountdown(ms) {
+  if (ms <= 0) return "Now";
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sc = s % 60;
+  return h > 0 ? `${h}h ${String(m).padStart(2,"0")}m` : `${m}m ${String(sc).padStart(2,"0")}s`;
+}
+function fmtTime(ts) { return ts ? new Date(ts).toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" }) : "—"; }
+function fmtDate(ts) { return ts ? new Date(ts).toLocaleDateString([], { month:"short", day:"numeric" }) : ""; }
+function load(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } }
+function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+
+const SMELL_OPTS = ["Fresh & Milky","Pleasantly Sour","Very Sour/Acidic","Alcoholic/Boozy","Cheesy","Off/Unpleasant"];
+const TEXTURE_OPTS = ["Thick & Sticky","Bubbly & Airy","Liquidy","Stringy/Elastic","Dense & Heavy"];
+const COLOR_OPTS = ["Creamy White","Off-White","Light Tan","Darker Tan","Grayish"];
+
+const PCFG = {
+  rising:   { label:"Rising",    emoji:"🌿", color:"#7ec87b", bg:"rgba(126,200,123,0.12)", fill:"#b6e8a8", h:"44%" },
+  peak:     { label:"At Peak",   emoji:"✨", color:"#f5c542", bg:"rgba(245,197,66,0.18)",  fill:"#ffe97a", h:"82%" },
+  declining:{ label:"Declining", emoji:"📉", color:"#e8894a", bg:"rgba(232,137,74,0.12)",  fill:"#f2c49b", h:"57%" },
+  hungry:   { label:"Feed Me",   emoji:"🍽️", color:"#e05252", bg:"rgba(224,82,82,0.12)",   fill:"#f9bfbf", h:"27%" },
+};
+
+const BUBBLES = Array.from({length:14},(_,i)=>({
+  id:i, left:Math.random()*86+5, size:Math.random()*9+4,
+  delay:Math.random()*5, dur:Math.random()*2.5+2.5
+}));
+
+// ── Tiny components ──────────────────────────────────────────────────────────
+function Chip({ active, onClick, children, color="#c8763a" }) {
+  return (
+    <button onClick={onClick} style={{
+      padding:"5px 13px", borderRadius:999, cursor:"pointer", transition:"all .18s",
+      fontFamily:"'Lora',serif", fontSize:"0.8rem", whiteSpace:"nowrap",
+      border:`1.5px solid ${active ? color : "rgba(255,255,255,0.1)"}`,
+      background: active ? color+"22" : "transparent",
+      color: active ? color : "#6a5030",
+    }}>{children}</button>
+  );
+}
+function Row({ label, value }) {
+  return (
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"5px 0",borderBottom:"1px solid rgba(255,255,255,0.04)"}}>
+      <span style={{color:"#5a4020",fontFamily:"'Lora',serif",fontSize:"0.78rem",fontStyle:"italic"}}>{label}</span>
+      <span style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontSize:"0.85rem",fontWeight:600}}>{value}</span>
+    </div>
+  );
+}
+function Card({ children, style={}, accent=false }) {
+  return (
+    <div style={{
+      background:"rgba(255,255,255,0.032)", borderRadius:16, padding:"16px 16px",
+      border: accent ? "1px solid rgba(200,118,58,0.25)" : "1px solid rgba(255,255,255,0.07)",
+      ...style
+    }}>{children}</div>
+  );
+}
+function SecTitle({ children }) {
+  return <div style={{color:"#7a5a28",fontFamily:"'Playfair Display',serif",fontSize:"0.68rem",fontWeight:700,letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:10}}>{children}</div>;
+}
+function RangeSlider({ label, value, min, max, step=1, unit="", onChange, color="#c8763a", hint="" }) {
+  return (
+    <div style={{marginBottom:14}}>
+      <div style={{display:"flex",justifyContent:"space-between",marginBottom:5}}>
+        <span style={{color:"#7a5a28",fontFamily:"'Lora',serif",fontSize:"0.78rem",fontStyle:"italic"}}>{label}</span>
+        <span style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontSize:"0.85rem",fontWeight:700}}>{value}{unit}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={e=>onChange(parseFloat(e.target.value))}
+        style={{width:"100%",accentColor:color,cursor:"pointer"}} />
+      {hint && <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:"0.72rem",marginTop:4}}>{hint}</div>}
+    </div>
+  );
+}
+function Jar({ phase }) {
+  const cfg = phase ? PCFG[phase] : null;
+  const fill = cfg?.fill || "#2a1a08";
+  const h = cfg?.h || "10%";
+  const active = phase==="rising"||phase==="peak";
+  return (
+    <div style={{position:"relative",width:112,height:175,margin:"0 auto"}}>
+      {/* lid */}
+      <div style={{position:"absolute",top:0,left:"50%",transform:"translateX(-50%)",width:84,height:20,borderRadius:"6px 6px 2px 2px",background:"rgba(255,255,255,0.08)",border:"2px solid rgba(255,255,255,0.15)"}}/>
+      {/* body */}
+      <div style={{position:"absolute",bottom:0,left:"50%",transform:"translateX(-50%)",width:106,height:158,borderRadius:"8px 8px 22px 22px",background:"rgba(255,255,255,0.04)",border:"2.5px solid rgba(255,255,255,0.13)",overflow:"hidden",boxShadow:"inset 2px 0 10px rgba(255,255,255,0.03),0 6px 28px rgba(0,0,0,0.5)"}}>
+        {/* fill */}
+        <div style={{position:"absolute",bottom:0,left:0,right:0,height:h,background:`linear-gradient(180deg,${fill}99 0%,${fill} 100%)`,transition:"height 1.3s cubic-bezier(.4,0,.2,1),background 1.2s"}}>
+          {active && BUBBLES.map(b=>(
+            <div key={b.id} style={{position:"absolute",bottom:0,left:`${b.left}%`,width:b.size,height:b.size,borderRadius:"50%",background:"rgba(255,255,255,0.28)",animation:`rise ${b.dur}s ${b.delay}s linear infinite`}}/>
+          ))}
+        </div>
+        {/* shine */}
+        <div style={{position:"absolute",top:0,left:7,width:11,height:"100%",background:"linear-gradient(90deg,rgba(255,255,255,0.06) 0%,transparent 100%)",borderRadius:4,pointerEvents:"none"}}/>
+        {/* label */}
+        <div style={{position:"absolute",bottom:38,left:"50%",transform:"translateX(-50%)",width:68,background:"rgba(255,248,220,0.08)",border:"1px solid rgba(255,248,220,0.13)",borderRadius:4,padding:"3px 0",textAlign:"center",color:"#f5e9d0",fontFamily:"'Lora',serif",fontSize:"0.58rem",fontStyle:"italic",letterSpacing:"0.07em",whiteSpace:"nowrap"}}>
+          my starter
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+export default function App() {
+  const [tab, setTab] = useState("dash");
+  const [now, setNow] = useState(Date.now());
+  const [currentFeed, setCurrentFeed] = useState(()=>load("sd2_feed",null));
+  const [history, setHistory] = useState(()=>load("sd2_hist",[]));
+  const [model, setModel] = useState(()=>load("sd2_model",{correctionFactor:1.0,corrections:[]}));
+  const [btStatus, setBtStatus] = useState("idle");
+
+  // feed form
+  const [ff, setFf] = useState({ starterG:50, flourG:50, waterG:50, flourType:"ap", tempC:21 });
+  // observation form
+  const [of_, setOf] = useState({ risePercent:50, smell:"", texture:"", color:"", bubbles:3, notes:"" });
+  // correction
+  const [corrH, setCorrH] = useState("");
+  const [showCorr, setShowCorr] = useState(false);
+  const [justFed, setJustFed] = useState(false);
+
+  const pred = currentFeed ? computePrediction(currentFeed, model) : null;
+  const phase = getPhase(currentFeed?.time, pred, now);
+  const cfg = phase ? PCFG[phase] : null;
+  const progress = (() => {
+    if (!currentFeed||!pred) return 0;
+    const h = (now-currentFeed.time)/3600000;
+    return Math.min(100,(h/pred.peakHours)*100);
+  })();
+  const msToPeak = currentFeed ? Math.max(0, currentFeed.time + pred.riseHours*3600000 - now) : 0;
+  const msToFeed = currentFeed ? Math.max(0, currentFeed.time + pred.feedCycle*3600000 - now) : 0;
+  const hoursElapsed = currentFeed ? (now-currentFeed.time)/3600000 : 0;
+
+  useEffect(()=>{const t=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(t);},[]);
+  useEffect(()=>save("sd2_feed",currentFeed),[currentFeed]);
+  useEffect(()=>save("sd2_hist",history),[history]);
+  useEffect(()=>save("sd2_model",model),[model]);
+
+  const healthScore = (() => {
+    const obs = currentFeed?.observations;
+    if(!obs||!obs.length) return null;
+    const last=obs[obs.length-1];
+    let s=0;
+    if(last.risePercent>=100)s+=30; else if(last.risePercent>=60)s+=20; else if(last.risePercent>=30)s+=10; else s+=3;
+    if(["Pleasantly Sour","Fresh & Milky"].includes(last.smell))s+=25; else if(last.smell)s+=8;
+    s += last.bubbles*5;
+    if(["Bubbly & Airy","Stringy/Elastic"].includes(last.texture))s+=20; else if(last.texture)s+=8;
+    return Math.min(100,s);
+  })();
+
+  async function connectBT() {
+    setBtStatus("connecting");
+    try {
+      if(!navigator.bluetooth) throw new Error("unavailable");
+      const device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices:true,
+        optionalServices:["environmental_sensing","health_thermometer"],
+      });
+      setBtStatus("connected");
+      setFf(f=>({...f,tempC:22}));
+    } catch(e) {
+      setBtStatus(e.message==="unavailable"?"unavailable":"idle");
+    }
+  }
+
+  function doFeed() {
+    const feed={ ...ff, time:Date.now(), observations:[] };
+    setCurrentFeed(feed);
+    setHistory(h=>[feed,...h].slice(0,25));
+    setJustFed(true);
+    setTimeout(()=>setJustFed(false),2200);
+    setTab("dash");
+  }
+  function saveObs() {
+    if(!currentFeed) return;
+    const obs={...of_,time:Date.now()};
+    const updated={...currentFeed,observations:[...(currentFeed.observations||[]),obs]};
+    setCurrentFeed(updated);
+    setHistory(h=>h.map((f,i)=>i===0?updated:f));
+    setOf({risePercent:50,smell:"",texture:"",color:"",bubbles:3,notes:""});
+    setTab("dash");
+  }
+  function saveCorr() {
+    const actual=parseFloat(corrH);
+    if(!actual||!pred) return;
+    const corrs=[...(model.corrections||[]),{expected:pred.riseHours,actual,factor:actual/pred.riseHours}].slice(-12);
+    const avg=corrs.reduce((s,c)=>s+c.factor,0)/corrs.length;
+    setModel({correctionFactor:avg,corrections:corrs});
+    setCorrH(""); setShowCorr(false);
+  }
+
+  const prevPred = computePrediction(ff, model);
+
+  return (
+    <div style={{minHeight:"100vh",maxWidth:430,margin:"0 auto",background:"linear-gradient(155deg,#110c04 0%,#221406 45%,#110c05 100%)",fontFamily:"'Georgia',serif",paddingBottom:90,position:"relative",overflowX:"hidden"}}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,600;0,700;1,400&family=Lora:ital,wght@0,400;0,500;1,400&display=swap');
+        *{box-sizing:border-box}
+        @keyframes rise{0%{transform:translateY(0) scale(1);opacity:.65}80%{opacity:.25}100%{transform:translateY(-140px) scale(.35);opacity:0}}
+        @keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+        @keyframes glow{0%,100%{box-shadow:0 0 0 0 rgba(245,197,66,.45)}50%{box-shadow:0 0 0 18px rgba(245,197,66,0)}}
+        input[type=range]{-webkit-appearance:none;height:4px;border-radius:4px;background:rgba(255,255,255,.09);outline:none;width:100%}
+        input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#c8763a;cursor:pointer}
+        textarea,input[type=number]{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.11);color:#f5e9d0;border-radius:10px;padding:10px 12px;font-family:'Lora',serif;font-size:.86rem;outline:none;width:100%;transition:border .2s;resize:vertical}
+        textarea:focus,input[type=number]:focus{border-color:rgba(200,118,58,.5)}
+        .btn{border:none;border-radius:40px;padding:12px 26px;font-family:'Playfair Display',serif;font-size:.95rem;font-weight:700;cursor:pointer;transition:all .18s;display:inline-flex;align-items:center;gap:7px}
+        .btn:hover{filter:brightness(1.12);transform:translateY(-2px)}
+        .btn:active{transform:scale(.97)}
+        .panel{animation:fadeUp .22s ease}
+        .chip-row{display:flex;flex-wrap:wrap;gap:7px}
+        ::-webkit-scrollbar{width:4px}
+        ::-webkit-scrollbar-thumb{background:rgba(200,118,58,.25);border-radius:4px}
+      `}</style>
+
+      {/* Header */}
+      <div style={{padding:"26px 20px 0",textAlign:"center"}}>
+        <div style={{color:"#5a3c18",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".75rem",letterSpacing:".22em"}}>living culture tracker</div>
+        <h1 style={{fontFamily:"'Playfair Display',serif",fontSize:"1.85rem",color:"#f5e9d0",margin:"3px 0 0",letterSpacing:"-.01em"}}>Starter Intelligence</h1>
+        <div style={{width:36,height:2,background:"#c8763a",margin:"10px auto 0",borderRadius:2}}/>
+        {model.corrections?.length>0&&(
+          <div style={{marginTop:8,display:"inline-block",padding:"2px 12px",borderRadius:999,background:"rgba(126,200,123,.1)",border:"1px solid rgba(126,200,123,.2)",color:"#7ec87b",fontFamily:"'Lora',serif",fontSize:".7rem"}}>
+            ✦ {model.corrections.length} correction{model.corrections.length!==1?"s":""} learned · ×{model.correctionFactor.toFixed(2)}
+          </div>
+        )}
+      </div>
+
+      {/* Nav tabs */}
+      <div style={{display:"flex",justifyContent:"center",gap:20,padding:"14px 20px 0",borderBottom:"1px solid rgba(255,255,255,.05)",marginTop:12}}>
+        {[["dash","Dashboard"],["feed","New Feed"],["obs","Observe"],["hist","History"]].map(([id,lbl])=>(
+          <button key={id} onClick={()=>setTab(id)} style={{
+            background:"none",border:"none",cursor:"pointer",padding:"0 0 9px",
+            fontFamily:"'Lora',serif",fontSize:".7rem",letterSpacing:".1em",textTransform:"uppercase",
+            color:tab===id?"#c8763a":"#3a2810",
+            borderBottom:tab===id?"2px solid #c8763a":"2px solid transparent",
+            transition:"color .18s",
+          }}>{lbl}</button>
+        ))}
+      </div>
+
+      <div style={{padding:"18px 16px"}}>
+
+        {/* ═══════════════════════════ DASHBOARD ═══════════════════════════════ */}
+        {tab==="dash"&&<div className="panel">
+          <div style={{textAlign:"center",marginBottom:18}}>
+            <Jar phase={phase}/>
+            {cfg&&(
+              <div style={{marginTop:12}}>
+                <span style={{display:"inline-block",padding:"5px 20px",borderRadius:999,background:cfg.bg,color:cfg.color,fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".93rem",animation:phase==="peak"?"glow 2s infinite":"none"}}>
+                  {cfg.emoji} {cfg.label}
+                </span>
+              </div>
+            )}
+            {!currentFeed&&(
+              <p style={{color:"#3a2810",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".88rem",marginTop:16}}>
+                No feed logged — tap <strong style={{color:"#c8763a"}}>New Feed</strong> to start.
+              </p>
+            )}
+          </div>
+
+          {currentFeed&&pred&&<>
+            {/* Progress bar with markers */}
+            <div style={{marginBottom:14}}>
+              <div style={{display:"flex",justifyContent:"space-between",color:"#4a3010",fontSize:".68rem",fontFamily:"'Lora',serif",marginBottom:5}}>
+                <span>Fed {fmtTime(currentFeed.time)}</span>
+                <span>Peak ~{fmtTime(currentFeed.time+pred.riseHours*3600000)}</span>
+                <span>Feed ~{fmtTime(currentFeed.time+pred.feedCycle*3600000)}</span>
+              </div>
+              <div style={{height:7,borderRadius:99,background:"rgba(255,255,255,.06)",overflow:"hidden"}}>
+                <div style={{height:"100%",width:`${progress}%`,borderRadius:99,background:cfg?`linear-gradient(90deg,${cfg.color}55,${cfg.color})`:"#c8763a",transition:"width 1s linear"}}/>
+              </div>
+            </div>
+
+            {/* Countdown cards */}
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12}}>
+              {[
+                { lbl: phase==="peak"?"Peak — Now!":phase==="declining"||phase==="hungry"?"Peak passed":"Peak in", val: phase==="peak"?"✨ Bake now!":(phase==="declining"||phase==="hungry")?"Passed":fmtCountdown(msToPeak), hi: phase==="peak" },
+                { lbl: phase==="hungry"?"Feed now!":"Feed again in", val: phase==="hungry"?"🍽️ Now!":fmtCountdown(msToFeed), hi: phase==="hungry" },
+              ].map(({lbl,val,hi})=>(
+                <Card key={lbl} style={{textAlign:"center"}}>
+                  <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".68rem",marginBottom:4}}>{lbl}</div>
+                  <div style={{color:hi?"#f5c542":"#f5e9d0",fontFamily:"'Playfair Display',serif",fontSize:"1.05rem",fontWeight:700}}>{val}</div>
+                </Card>
+              ))}
+            </div>
+
+            {/* Feed summary */}
+            <Card style={{marginBottom:12}}>
+              <SecTitle>This Feed</SecTitle>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6,marginBottom:10}}>
+                {[["Starter",currentFeed.starterG+"g"],["Flour",currentFeed.flourG+"g"],["Water",currentFeed.waterG+"g"]].map(([l,v])=>(
+                  <div key={l} style={{textAlign:"center",padding:"6px 4px",borderRadius:10,background:"rgba(255,255,255,.03)"}}>
+                    <div style={{color:"#4a3010",fontSize:".65rem",fontFamily:"'Lora',serif",marginBottom:2}}>{l}</div>
+                    <div style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontWeight:700,fontSize:".9rem"}}>{v}</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                {[FLOUR_TYPES.find(f=>f.id===currentFeed.flourType)?.label,`${currentFeed.tempC}°C`,`${hoursElapsed.toFixed(1)}h elapsed`].map(t=>(
+                  <span key={t} style={{padding:"3px 10px",borderRadius:999,background:"rgba(255,255,255,.04)",color:"#7a5a28",fontSize:".72rem",fontFamily:"'Lora',serif"}}>{t}</span>
+                ))}
+              </div>
+            </Card>
+
+            {/* Health score */}
+            {healthScore!==null&&(
+              <Card style={{marginBottom:12}}>
+                <SecTitle>Starter Health Score</SecTitle>
+                <div style={{display:"flex",alignItems:"center",gap:14}}>
+                  <div style={{position:"relative",width:58,height:58,flexShrink:0}}>
+                    <svg width="58" height="58" viewBox="0 0 58 58">
+                      <circle cx="29" cy="29" r="23" fill="none" stroke="rgba(255,255,255,.07)" strokeWidth="5"/>
+                      <circle cx="29" cy="29" r="23" fill="none"
+                        stroke={healthScore>72?"#7ec87b":healthScore>42?"#f5c542":"#e05252"}
+                        strokeWidth="5" strokeLinecap="round"
+                        strokeDasharray={`${healthScore*1.445} 144.5`}
+                        strokeDashoffset="36.1" transform="rotate(-90 29 29)"
+                        style={{transition:"stroke-dasharray 1s"}}
+                      />
+                    </svg>
+                    <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontSize:".88rem",fontWeight:700}}>{healthScore}</div>
+                  </div>
+                  <div>
+                    <div style={{color:"#f5e9d0",fontFamily:"'Lora',serif",fontSize:".86rem"}}>
+                      {healthScore>78?"🌟 Thriving — looks incredible":healthScore>55?"👍 Healthy & active":healthScore>35?"⚠️ Needs attention":"🆘 Struggling — check conditions"}
+                    </div>
+                    <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".72rem",marginTop:3}}>
+                      From {currentFeed.observations?.length} observation{currentFeed.observations?.length!==1?"s":""}
+                    </div>
+                  </div>
+                </div>
+              </Card>
+            )}
+
+            {/* Latest observation */}
+            {currentFeed.observations?.length>0&&(()=>{
+              const last=currentFeed.observations[currentFeed.observations.length-1];
+              return (
+                <Card style={{marginBottom:12}}>
+                  <SecTitle>Latest Observation · {fmtTime(last.time)}</SecTitle>
+                  <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:last.notes?8:0}}>
+                    <span style={{color:"#b89870",fontFamily:"'Lora',serif",fontSize:".8rem"}}>📏 +{last.risePercent}% rise</span>
+                    {last.smell&&<span style={{color:"#b89870",fontFamily:"'Lora',serif",fontSize:".8rem"}}>👃 {last.smell}</span>}
+                    {last.texture&&<span style={{color:"#b89870",fontFamily:"'Lora',serif",fontSize:".8rem"}}>🫳 {last.texture}</span>}
+                    {last.color&&<span style={{color:"#b89870",fontFamily:"'Lora',serif",fontSize:".8rem"}}>🎨 {last.color}</span>}
+                    <span style={{color:"#b89870",fontFamily:"'Lora',serif",fontSize:".8rem"}}>🫧 {"●".repeat(last.bubbles)}{"○".repeat(5-last.bubbles)}</span>
+                  </div>
+                  {last.notes&&<p style={{color:"#4a3010",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".76rem",margin:0}}>{last.notes}</p>}
+                </Card>
+              );
+            })()}
+
+            {/* Correction panel */}
+            <button onClick={()=>setShowCorr(v=>!v)} style={{width:"100%",padding:"10px",borderRadius:12,background:"rgba(255,255,255,.025)",border:"1px solid rgba(255,255,255,.06)",color:"#4a3010",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".78rem",cursor:"pointer",marginBottom:8,transition:"all .18s"}}>
+              {showCorr?"▲ Hide correction":"▾ Timer off from reality? Teach the app"}
+            </button>
+            {showCorr&&(
+              <Card style={{marginBottom:12,animation:"fadeUp .2s ease"}} accent>
+                <SecTitle>Correct the Prediction</SecTitle>
+                <p style={{color:"#5a3c18",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".78rem",marginBottom:12}}>
+                  Enter when your starter <em>actually</em> peaked. The app learns and adjusts future timelines for your specific culture.
+                </p>
+                <Row label="App predicted peak" value={`${pred.riseHours.toFixed(1)}h`}/>
+                <Row label="Current correction factor" value={`×${model.correctionFactor.toFixed(2)}`}/>
+                <div style={{marginTop:12,marginBottom:10}}>
+                  <label style={{color:"#7a5a28",fontFamily:"'Lora',serif",fontSize:".78rem",display:"block",marginBottom:6}}>Actual hours to peak</label>
+                  <input type="number" placeholder="e.g. 5.5" min=".5" max="24" step=".25" value={corrH} onChange={e=>setCorrH(e.target.value)}/>
+                </div>
+                <button className="btn" onClick={saveCorr} style={{background:"#7ec87b",color:"#0a1f0a",width:"100%",justifyContent:"center"}}>✓ Save — Teach My Starter</button>
+              </Card>
+            )}
+
+            <button className="btn" onClick={()=>setTab("obs")} style={{background:"rgba(200,118,58,.13)",color:"#c8763a",border:"1px solid rgba(200,118,58,.28)",width:"100%",justifyContent:"center",fontSize:".9rem"}}>
+              + Log Observation
+            </button>
+          </>}
+        </div>}
+
+        {/* ═══════════════════════════ NEW FEED ════════════════════════════════ */}
+        {tab==="feed"&&<div className="panel">
+          <Card style={{marginBottom:12}}>
+            <SecTitle>Ratio (grams)</SecTitle>
+            <RangeSlider label="Starter" value={ff.starterG} min={5} max={300} step={5} unit="g" onChange={v=>setFf(f=>({...f,starterG:v}))}/>
+            <RangeSlider label="Flour" value={ff.flourG} min={5} max={600} step={5} unit="g" onChange={v=>setFf(f=>({...f,flourG:v}))}/>
+            <RangeSlider label="Water" value={ff.waterG} min={5} max={600} step={5} unit="g" onChange={v=>setFf(f=>({...f,waterG:v}))}/>
+            <div style={{marginTop:4,padding:"8px 12px",borderRadius:10,background:"rgba(255,255,255,.03)",color:"#7a5a28",fontFamily:"'Lora',serif",fontSize:".78rem",display:"flex",gap:16,flexWrap:"wrap"}}>
+              <span>Ratio <strong style={{color:"#f5e9d0"}}>1 : {(ff.flourG/ff.starterG).toFixed(1)} : {(ff.waterG/ff.starterG).toFixed(1)}</strong></span>
+              <span>Hydration <strong style={{color:"#f5e9d0"}}>{Math.round(ff.waterG/ff.flourG*100)}%</strong></span>
+            </div>
+          </Card>
+
+          <Card style={{marginBottom:12}}>
+            <SecTitle>Flour Type</SecTitle>
+            <div className="chip-row">
+              {FLOUR_TYPES.map(f=>(
+                <Chip key={f.id} active={ff.flourType===f.id} onClick={()=>setFf(ff2=>({...ff2,flourType:f.id}))}>{f.label}</Chip>
+              ))}
+            </div>
+          </Card>
+
+          <Card style={{marginBottom:12}}>
+            <SecTitle>Temperature</SecTitle>
+            <button className="btn" onClick={connectBT} style={{
+              background:btStatus==="connected"?"rgba(126,200,123,.14)":"rgba(255,255,255,.05)",
+              color:btStatus==="connected"?"#7ec87b":btStatus==="unavailable"?"#4a3010":"#8a6840",
+              border:`1px solid ${btStatus==="connected"?"rgba(126,200,123,.28)":"rgba(255,255,255,.1)"}`,
+              padding:"9px 16px",fontSize:".78rem",marginBottom:14,width:"100%",justifyContent:"center",
+            }}>
+              {btStatus==="connected"?"✓ Thermometer connected":btStatus==="connecting"?"⟳ Connecting…":btStatus==="unavailable"?"Bluetooth not available on this device":"⌁ Connect Smart Thermometer (Bluetooth)"}
+            </button>
+            <RangeSlider label="Temperature" value={ff.tempC} min={10} max={36} step={.5} unit="°C" color="#e8894a"
+              hint={ff.tempC<17?"🥶 Cold kitchen — very slow, long rise":ff.tempC<20?"🌡️ Cool — leisurely rise":ff.tempC<24?"✓ Ideal range":ff.tempC<28?"🌶️ Warm — faster activity":ff.tempC<32?"🔥 Hot — quick rise, narrow peak":"🚨 Very hot — watch carefully!"}
+              onChange={v=>setFf(f=>({...f,tempC:v}))}/>
+          </Card>
+
+          {/* Predicted timeline preview */}
+          <Card style={{marginBottom:16}} accent>
+            <SecTitle>Predicted Timeline</SecTitle>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8,marginBottom:10}}>
+              {[["Peak in",`~${prevPred.riseHours.toFixed(1)}h`],["Peak window",`~${(prevPred.peakHours-prevPred.riseHours).toFixed(1)}h`],["Feed again",`~${prevPred.feedCycle.toFixed(1)}h`]].map(([l,v])=>(
+                <div key={l} style={{textAlign:"center",padding:"8px 4px",borderRadius:10,background:"rgba(255,255,255,.03)"}}>
+                  <div style={{color:"#4a3010",fontSize:".65rem",fontFamily:"'Lora',serif",marginBottom:3}}>{l}</div>
+                  <div style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontWeight:700,fontSize:".9rem"}}>{v}</div>
+                </div>
+              ))}
+            </div>
+            {model.corrections?.length>0&&(
+              <div style={{color:"#7ec87b",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".72rem"}}>
+                ✦ Adjusted with {model.corrections.length} learned correction{model.corrections.length!==1?"s":""} (×{model.correctionFactor.toFixed(2)})
+              </div>
+            )}
+          </Card>
+
+          <button className="btn" onClick={doFeed} style={{background:"#c8763a",color:"#fff8ef",width:"100%",justifyContent:"center",fontSize:"1.05rem",padding:"14px"}}>
+            {justFed?"✓ Feed Logged!":"Log Feed Now"}
+          </button>
+        </div>}
+
+        {/* ═══════════════════════════ OBSERVE ═════════════════════════════════ */}
+        {tab==="obs"&&<div className="panel">
+          {!currentFeed?(
+            <p style={{color:"#3a2810",fontFamily:"'Lora',serif",fontStyle:"italic",textAlign:"center",marginTop:40}}>Log a feed first.</p>
+          ):<>
+            <Card style={{marginBottom:12}}>
+              <SecTitle>Rise</SecTitle>
+              <RangeSlider label="How much has it risen?" value={of_.risePercent} min={0} max={200} step={5} unit="%" color="#7ec87b"
+                hint={of_.risePercent<20?"Barely moved":of_.risePercent<50?"Just starting to grow":of_.risePercent<80?"Noticeably growing":of_.risePercent<120?"Nearly doubled 🎉":of_.risePercent<160?"More than doubled! 🌟":"Extraordinary rise! 🏆"}
+                onChange={v=>setOf(f=>({...f,risePercent:v}))}/>
+            </Card>
+
+            <Card style={{marginBottom:12}}>
+              <SecTitle>Bubble Activity</SecTitle>
+              <div style={{display:"flex",gap:8}}>
+                {[1,2,3,4,5].map(n=>(
+                  <button key={n} onClick={()=>setOf(f=>({...f,bubbles:n}))} style={{
+                    flex:1,padding:"10px 2px",borderRadius:10,border:"none",
+                    background:of_.bubbles>=n?"rgba(200,118,58,.2)":"rgba(255,255,255,.04)",
+                    color:of_.bubbles>=n?"#c8763a":"#3a2810",fontSize:"1rem",cursor:"pointer",transition:"all .15s",
+                  }}>🫧</button>
+                ))}
+              </div>
+              <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:".72rem",textAlign:"center",marginTop:6}}>
+                {["","Barely any bubbles","A few bubbles","Moderate activity","Very bubbly","Extremely active!"][of_.bubbles]}
+              </div>
+            </Card>
+
+            <Card style={{marginBottom:12}}>
+              <SecTitle>Smell</SecTitle>
+              <div className="chip-row">
+                {SMELL_OPTS.map(s=>(
+                  <Chip key={s} active={of_.smell===s} onClick={()=>setOf(f=>({...f,smell:f.smell===s?"":s}))}>{s}</Chip>
+                ))}
+              </div>
+            </Card>
+
+            <Card style={{marginBottom:12}}>
+              <SecTitle>Texture</SecTitle>
+              <div className="chip-row">
+                {TEXTURE_OPTS.map(s=>(
+                  <Chip key={s} active={of_.texture===s} onClick={()=>setOf(f=>({...f,texture:f.texture===s?"":s}))}>{s}</Chip>
+                ))}
+              </div>
+            </Card>
+
+            <Card style={{marginBottom:12}}>
+              <SecTitle>Color</SecTitle>
+              <div className="chip-row">
+                {COLOR_OPTS.map(s=>(
+                  <Chip key={s} active={of_.color===s} onClick={()=>setOf(f=>({...f,color:f.color===s?"":s}))}>{s}</Chip>
+                ))}
+              </div>
+            </Card>
+
+            <Card style={{marginBottom:16}}>
+              <SecTitle>Notes</SecTitle>
+              <textarea rows={3} placeholder="Hooch layer, unusual smell, how it looks at the edges, anything notable…"
+                value={of_.notes} onChange={e=>setOf(f=>({...f,notes:e.target.value}))}/>
+            </Card>
+
+            <button className="btn" onClick={saveObs} style={{background:"#c8763a",color:"#fff8ef",width:"100%",justifyContent:"center",fontSize:"1rem",padding:"13px"}}>
+              Save Observation
+            </button>
+          </>}
+        </div>}
+
+        {/* ═══════════════════════════ HISTORY ═════════════════════════════════ */}
+        {tab==="hist"&&<div className="panel">
+          <Card style={{marginBottom:14,border:"1px solid rgba(126,200,123,.18)"}}>
+            <SecTitle>Adaptive Learning Model</SecTitle>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:12}}>
+              <div style={{textAlign:"center",padding:"10px",borderRadius:12,background:"rgba(255,255,255,.03)"}}>
+                <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:".68rem",marginBottom:4}}>Correction Factor</div>
+                <div style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontWeight:700,fontSize:"1.5rem"}}>{model.correctionFactor.toFixed(2)}×</div>
+                <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".68rem",marginTop:3}}>
+                  {model.correctionFactor>1.12?"Slower than baseline":model.correctionFactor<0.88?"Faster than baseline":"Near baseline"}
+                </div>
+              </div>
+              <div style={{textAlign:"center",padding:"10px",borderRadius:12,background:"rgba(255,255,255,.03)"}}>
+                <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:".68rem",marginBottom:4}}>Data Points</div>
+                <div style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontWeight:700,fontSize:"1.5rem"}}>{model.corrections?.length||0}</div>
+                <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".68rem",marginTop:3}}>
+                  {(model.corrections?.length||0)<3?"Add more for accuracy":(model.corrections?.length||0)<7?"Improving accuracy":"Good model accuracy"}
+                </div>
+              </div>
+            </div>
+            {model.corrections?.length>0&&(
+              <div style={{marginBottom:10}}>
+                <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:".68rem",marginBottom:8,textTransform:"uppercase",letterSpacing:".1em"}}>Correction Log</div>
+                {model.corrections.slice(-6).reverse().map((c,i)=>(
+                  <div key={i} style={{display:"flex",gap:8,padding:"5px 0",borderBottom:"1px solid rgba(255,255,255,.04)",color:"#5a4020",fontFamily:"'Lora',serif",fontSize:".76rem"}}>
+                    <span>Pred {c.expected.toFixed(1)}h</span>
+                    <span style={{color:"#4a3010"}}>→</span>
+                    <span style={{color:"#c8763a"}}>Actual {c.actual.toFixed(1)}h</span>
+                    <span style={{marginLeft:"auto",color:c.factor>1?"#e8894a":"#7ec87b"}}>{c.factor>1?"+":""}{((c.factor-1)*100).toFixed(0)}%</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <button onClick={()=>setModel({correctionFactor:1.0,corrections:[]})} style={{background:"none",border:"none",color:"#3a1818",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".72rem",cursor:"pointer",textDecoration:"underline",padding:0}}>
+              Reset learning model
+            </button>
+          </Card>
+
+          <SecTitle>Feed Log</SecTitle>
+          {history.length===0&&<p style={{color:"#3a2810",fontFamily:"'Lora',serif",fontStyle:"italic"}}>No feeds yet.</p>}
+          {history.map((feed,i)=>(
+            <Card key={feed.time} style={{marginBottom:10}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:8}}>
+                <div>
+                  <div style={{color:"#f5e9d0",fontFamily:"'Playfair Display',serif",fontWeight:600,fontSize:".9rem"}}>{fmtDate(feed.time)} at {fmtTime(feed.time)}</div>
+                  <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:".72rem",marginTop:2}}>
+                    {FLOUR_TYPES.find(f=>f.id===feed.flourType)?.label} · {feed.tempC}°C · {feed.starterG}:{feed.flourG}:{feed.waterG}g
+                  </div>
+                </div>
+                {i===0&&<span style={{padding:"2px 9px",borderRadius:999,background:"rgba(200,118,58,.15)",color:"#c8763a",fontSize:".65rem",fontFamily:"'Lora',serif",flexShrink:0}}>Current</span>}
+              </div>
+              {feed.observations?.length>0&&(
+                <div style={{color:"#4a3010",fontFamily:"'Lora',serif",fontSize:".72rem"}}>
+                  {feed.observations.length} observation{feed.observations.length!==1?"s":""} · Last: +{feed.observations[feed.observations.length-1].risePercent}% rise
+                </div>
+              )}
+            </Card>
+          ))}
+        </div>}
+      </div>
+
+      {/* Bottom hint */}
+      <div style={{position:"fixed",bottom:0,left:0,right:0,textAlign:"center",padding:"10px 20px 16px",background:"linear-gradient(0deg,#110c04 55%,transparent)",pointerEvents:"none"}}>
+        <p style={{color:"#2e1e08",fontFamily:"'Lora',serif",fontStyle:"italic",fontSize:".7rem",margin:0}}>
+          {phase==="peak"?"✨ Prime baking window — use your starter now":phase==="hungry"?"🍽️ Time to feed":phase==="rising"?"🌿 Rising — leave it undisturbed":"Log a feed to begin"}
+        </p>
+      </div>
+    </div>
+  );
+}
